@@ -437,6 +437,15 @@ static inline bool io_issue_needs_lock(unsigned int issue_flags)
 			(PF_IO_HANDOFF | PF_IO_WORKER);
 }
 
+/* blocking work in flight on the ring, see io_handoff_possible() */
+static inline void io_req_set_blocking(struct io_kiocb *req)
+{
+	if (!IS_ENABLED(CONFIG_THREAD_HANDOFF) || (req->flags & REQ_F_BLOCKING))
+		return;
+	io_req_set_flags(req, REQ_F_BLOCKING);
+	atomic_inc(&req->ctx->blocking_inflight);
+}
+
 /* a blocking issue got interrupted, retry on io-wq rather than restart */
 static inline bool io_issue_wants_restart(int ret)
 {

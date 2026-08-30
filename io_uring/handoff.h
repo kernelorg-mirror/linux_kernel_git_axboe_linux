@@ -8,6 +8,7 @@
 #ifdef CONFIG_THREAD_HANDOFF
 extern int sysctl_io_uring_handoff;
 
+bool io_handoff_possible(struct io_kiocb *req);
 bool __io_handoff_begin(struct io_kiocb *req);
 bool io_handoff_end(void);
 void io_handoff_prime(struct io_uring_task *tctx, struct io_ring_ctx *ctx);
@@ -62,6 +63,10 @@ static inline bool io_handoff_begin(struct io_kiocb *req,
 	return false;
 }
 static inline bool io_handoff_end(void)
+{
+	return false;
+}
+static inline bool io_handoff_possible(struct io_kiocb *req)
 {
 	return false;
 }
