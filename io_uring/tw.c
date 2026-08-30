@@ -302,7 +302,9 @@ void io_req_normal_work_add(struct io_kiocb *req)
 		return;
 	}
 
-	if (likely(!task_work_add(tctx->task, &tctx->task_work, ctx->notify_method)))
+	/* the tctx moves to another task with an identity handoff */
+	if (likely(!io_wq_task_work_add_follow(&tctx->task, &tctx->task_work,
+						ctx->notify_method)))
 		return;
 
 	io_fallback_tw(tctx);

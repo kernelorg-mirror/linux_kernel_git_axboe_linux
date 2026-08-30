@@ -229,8 +229,13 @@ static void io_msg_tw_fd_complete(struct callback_head *head)
 {
 	struct io_msg *msg = container_of(head, struct io_msg, tw);
 	struct io_kiocb *req = cmd_to_io_kiocb(msg);
+	struct io_ring_ctx *ctx = req->file->private_data;
 	int ret = -EOWNERDEAD;
 
+	/* queued before a handoff moved the submitter, send it after it */
+	if (unlikely(current != READ_ONCE(ctx->submitter_task)) &&
+	    !io_wq_task_work_add_follow(&ctx->submitter_task, head, TWA_SIGNAL))
+		return;
 	if (!(current->flags & PF_EXITING))
 		ret = io_msg_install_complete(req, IO_URING_F_UNLOCKED);
 	if (ret < 0)
@@ -242,10 +247,10 @@ static int io_msg_fd_remote(struct io_kiocb *req)
 {
 	struct io_ring_ctx *ctx = req->file->private_data;
 	struct io_msg *msg = io_kiocb_to_cmd(req, struct io_msg);
-	struct task_struct *task = ctx->submitter_task;
 
 	init_task_work(&msg->tw, io_msg_tw_fd_complete);
-	if (task_work_add(task, &msg->tw, TWA_SIGNAL))
+	if (io_wq_task_work_add_follow(&ctx->submitter_task, &msg->tw,
+				       TWA_SIGNAL))
 		return -EOWNERDEAD;
 
 	return IOU_ISSUE_SKIP_COMPLETE;

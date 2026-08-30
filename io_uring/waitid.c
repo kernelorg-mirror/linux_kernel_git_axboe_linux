@@ -119,6 +119,16 @@ static struct wait_queue_head *io_waitid_head(struct io_kiocb *req)
 	return &req->tctx->task->signal->wait_chldexit;
 }
 
+/*
+ * __WNOTHREAD is left to __do_wait() in task_work, don't filter wakeups on it:
+ * an identity handoff moves the children to another task of ours.
+ */
+static bool io_waitid_should_wake(struct wait_opts *wo, struct task_struct *p)
+{
+	wo->child_wait.private = rcu_access_pointer(p->parent);
+	return pid_child_should_wake(wo, p);
+}
+
 static int io_waitid_pids_wake(struct wait_queue_entry *wait,
 			       unsigned int mode, int sync, void *key)
 {
@@ -133,7 +143,7 @@ static int io_waitid_pids_wake(struct wait_queue_entry *wait,
 
 		if (wo->wo_pid != pid)
 			continue;
-		if (!pid_child_should_wake(wo, p))
+		if (!io_waitid_should_wake(wo, p))
 			continue;
 		/* multishot stays hashed until it terminates */
 		if (io_waitid_is_mshot(iwa->req)) {
@@ -916,7 +926,7 @@ static int io_waitid_wait(struct wait_queue_entry *wait, unsigned mode,
 	struct io_waitid_async *iwa = container_of(wo, struct io_waitid_async, wo);
 	struct task_struct *p = key;
 
-	if (!pid_child_should_wake(wo, p))
+	if (!io_waitid_should_wake(wo, p))
 		return 0;
 
 	if (io_waitid_is_mshot(iwa->req)) {

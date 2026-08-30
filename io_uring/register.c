@@ -280,6 +280,16 @@ static int io_register_enable_rings(struct io_ring_ctx *ctx)
 		return -EBADFD;
 
 	if (ctx->flags & IORING_SETUP_SINGLE_ISSUER) {
+		int ret;
+
+		/* a handoff finds the rings it is the submitter of by node */
+		mutex_unlock(&ctx->uring_lock);
+		ret = __io_uring_add_tctx_node(ctx);
+		mutex_lock(&ctx->uring_lock);
+		if (ret)
+			return ret;
+		if (!(ctx->flags & IORING_SETUP_R_DISABLED))
+			return -EBADFD;
 		ctx->submitter_task = get_task_struct(current);
 		/*
 		 * Lazy activation attempts would fail if it was polled before

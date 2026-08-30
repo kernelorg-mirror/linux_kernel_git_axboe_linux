@@ -7581,7 +7581,7 @@ static inline void sched_submit_work(struct task_struct *tsk)
 		wq_worker_sleeping(tsk);
 	else if (task_flags & PF_IO_WORKER)
 		io_wq_worker_sleeping(tsk);
-	else if (task_flags & PF_IO_HANDOFF)
+	else if (task_flags & PF_IO_HANDOFF)	/* not handed off yet */
 		io_uring_task_sleeping(tsk);
 
 	/*
