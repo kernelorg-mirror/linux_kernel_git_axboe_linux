@@ -20,6 +20,7 @@
 #include <linux/fs.h>
 #include <linux/file.h>
 #include <asm/syscall.h>
+#include <trace/events/io_uring.h>
 
 #include "io_uring.h"
 #include "io-wq.h"
@@ -72,7 +73,10 @@ void __io_handoff_restore_signals(struct io_handoff *ho)
 /* have a worker ready to take over, the claim at block time decides */
 static bool io_handoff_spare(struct io_uring_task *tctx, struct io_kiocb *req)
 {
-	return io_wq_handoff_spare(tctx->io_wq, !io_req_unbound(req), false);
+	if (io_wq_handoff_spare(tctx->io_wq, !io_req_unbound(req), false))
+		return true;
+	trace_io_uring_handoff_fail(req, "spare");
+	return false;
 }
 
 /*
@@ -91,39 +95,53 @@ bool io_handoff_possible(struct io_kiocb *req)
 	 * One handoff per submission, the promoted task punts what is left of
 	 * it: at depth, parallel workers beat a hop per blocking request.
 	 */
-	if (tctx->handoff.src)
+	if (tctx->handoff.src) {
+		trace_io_uring_handoff_fail(req, "chain");
 		return false;
+	}
 	/*
 	 * An opcode that blocked here before, with blocking work of this ring
 	 * still in flight: the inline issue would only add a hop, punt it.
 	 * Nothing in flight is the latency bound case, that one hands off.
 	 */
 	if (test_bit(req->opcode, ctx->handoff_blocks) &&
-	    atomic_read(&ctx->blocking_inflight))
+	    atomic_read(&ctx->blocking_inflight)) {
+		trace_io_uring_handoff_fail(req, "depth");
 		return false;
+	}
 	if (req->flags & REQ_F_HANDOFF)
 		return io_handoff_spare(tctx, req);
 	/* nonblocking semantics were asked for, -EAGAIN is the answer */
 	if (req->flags & REQ_F_NOWAIT)
 		return false;
-	if (ctx->flags & IO_HANDOFF_SETUP_EXCLUDE)
+	if (ctx->flags & IO_HANDOFF_SETUP_EXCLUDE) {
+		trace_io_uring_handoff_fail(req, "ring");
 		return false;
+	}
 	/* pollable files keep the nonblocking issue + poll retry path */
-	if (io_file_can_poll(req))
+	if (io_file_can_poll(req)) {
+		trace_io_uring_handoff_fail(req, "poll");
 		return false;
+	}
 	/* FMODE_NOWAIT files have a working nonblocking path, keep using it */
 	if ((def->pollin || def->pollout) && req->file &&
-	    (req->file->f_mode & FMODE_NOWAIT))
+	    (req->file->f_mode & FMODE_NOWAIT)) {
+		trace_io_uring_handoff_fail(req, "nowait-file");
 		return false;
+	}
 	if (!tctx->io_wq)
 		return false;
 	if (!io_handoff_spare(tctx, req))
 		return false;
-	if (!thread_handoff_allowed())
+	if (!thread_handoff_allowed()) {
+		trace_io_uring_handoff_fail(req, "task");
 		return false;
+	}
 	/* the SQ head is published while we may still be running */
-	if (io_req_sqe_copy(req, IO_URING_F_INLINE))
+	if (io_req_sqe_copy(req, IO_URING_F_INLINE)) {
+		trace_io_uring_handoff_fail(req, "sqe");
 		return false;
+	}
 	io_req_set_flags(req, REQ_F_HANDOFF);
 	return true;
 }
@@ -139,8 +157,10 @@ bool __io_handoff_begin(struct io_kiocb *req)
 	if (!io_handoff_possible(req))
 		return false;
 	/* would interrupt the issue right away, and can't be handled here */
-	if (task_sigpending(current))
+	if (task_sigpending(current)) {
+		trace_io_uring_handoff_fail(req, "signal");
 		return false;
+	}
 
 	ho->req = req;
 	io_handoff_block_signals(ho);
@@ -242,10 +262,14 @@ void io_uring_task_sleeping(struct task_struct *tsk)
 	struct task_struct *dst;
 
 	/* the issue path is touching state that needs the ring lock held */
-	if (ctx->submit_lock_depth)
+	if (ctx->submit_lock_depth) {
+		trace_io_uring_handoff_fail(req, "lock");
 		return;
-	if (!thread_handoff_prepare())
+	}
+	if (!thread_handoff_prepare()) {
+		trace_io_uring_handoff_fail(req, "prepare");
 		return;
+	}
 
 	/* don't let the woken worker preempt us before we've committed */
 	preempt_disable();
@@ -254,12 +278,14 @@ void io_uring_task_sleeping(struct task_struct *tsk)
 	if (!dst) {
 		preempt_enable();
 		thread_handoff_unmark(tsk);
+		trace_io_uring_handoff_fail(req, "worker");
 		return;
 	}
 
 	/* committed, @req is ours as the worker from here on */
 	ho->src = tsk;
 	thread_handoff_stats_take(&ho->stats);
+	trace_io_uring_handoff(req, dst);
 
 	/* this opcode blocks on this ring, and it's in flight from here on */
 	__set_bit(req->opcode, ctx->handoff_blocks);
@@ -295,6 +321,9 @@ static long io_handoff_resume(void)
 			force_sig(SIGKILL);
 		goto out;
 	}
+
+	trace_io_uring_handoff_resume(ctx, ho->req, task_pid_nr(src),
+				      ho->consumed, ho->to_submit);
 
 	/* flush what the blocked batch left behind, then submit the rest */
 	io_run_task_work();
