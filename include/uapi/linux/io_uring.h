@@ -255,9 +255,9 @@ enum io_uring_sqe_flags_bit {
 
 /*
  * Do not hand the submitter's thread identity to an io-wq worker when a
- * blockable request blocks inline. Requests still issue inline nonblocking,
- * and blockable requests that cannot complete that way are punted to io-wq
- * as before.
+ * blockable request blocks inline, and do not use the synchronous worker
+ * mode either. Requests still issue inline nonblocking, and blockable
+ * requests that cannot complete that way are punted to io-wq as before.
  */
 #define IORING_SETUP_NO_HANDOFF		(1U << 21)
 

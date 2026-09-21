@@ -540,6 +540,8 @@ IORING_SETUP_NO_HANDOFF never hands off, whatever this value is.
   identity moves to an idle io-wq worker, which finishes the
   submission and returns to userspace, while the submitter
   completes the request as a worker.
+2 Synchronous worker issue. An idle worker runs the request right
+  away while the submitter waits for it to finish or block.
 = ======================================================================
 
 

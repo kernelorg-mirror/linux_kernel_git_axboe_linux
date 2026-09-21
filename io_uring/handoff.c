@@ -133,7 +133,9 @@ bool io_handoff_possible(struct io_kiocb *req)
 		return false;
 	if (!io_handoff_spare(tctx, req))
 		return false;
-	if (!thread_handoff_allowed()) {
+	/* the sync switch doesn't move the identity */
+	if (sysctl_io_uring_handoff == IO_URING_HANDOFF_IDENTITY &&
+	    !thread_handoff_allowed()) {
 		trace_io_uring_handoff_fail(req, "task");
 		return false;
 	}
@@ -154,6 +156,8 @@ bool __io_handoff_begin(struct io_kiocb *req)
 {
 	struct io_handoff *ho = &current->io_uring->handoff;
 
+	if (sysctl_io_uring_handoff != IO_URING_HANDOFF_IDENTITY)
+		return false;
 	if (!io_handoff_possible(req))
 		return false;
 	/* would interrupt the issue right away, and can't be handled here */

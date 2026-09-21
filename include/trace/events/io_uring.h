@@ -711,6 +711,48 @@ TRACE_EVENT(io_uring_handoff,
 );
 
 /**
+ * io_uring_handoff_sync - a blocked submitter waits on an idle worker
+ *
+ * @req:	pointer to a submitted request
+ * @dst:	the idle io-wq worker task running the request synchronously
+ *
+ * Unlike io_uring_handoff, no identity moves to the worker: the
+ * submitter waits for the worker to finish or block.
+ */
+TRACE_EVENT(io_uring_handoff_sync,
+
+	TP_PROTO(struct io_kiocb *req, struct task_struct *dst),
+
+	TP_ARGS(req, dst),
+
+	TP_STRUCT__entry (
+		__field(  void *,	ctx		)
+		__field(  void *,	req		)
+		__field(  u64,		user_data	)
+		__field(  u8,		opcode		)
+		__field(  pid_t,	src_pid		)
+		__field(  pid_t,	dst_pid		)
+
+		__string( op_str, io_uring_get_opcode(req->opcode)	)
+	),
+
+	TP_fast_assign(
+		__entry->ctx		= req->ctx;
+		__entry->req		= req;
+		__entry->user_data	= req->cqe.user_data;
+		__entry->opcode		= req->opcode;
+		__entry->src_pid	= task_pid_nr(current);
+		__entry->dst_pid	= task_pid_nr(dst);
+
+		__assign_str(op_str);
+	),
+
+	TP_printk("ring %p, request %p, user_data 0x%llx, opcode %s, submitter %d waits on worker %d",
+		__entry->ctx, __entry->req, __entry->user_data,
+		__get_str(op_str), __entry->src_pid, __entry->dst_pid)
+);
+
+/**
  * io_uring_handoff_fail - a handoff didn't happen for a request
  *
  * @req:	pointer to the request being issued
