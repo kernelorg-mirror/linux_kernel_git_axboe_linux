@@ -1790,7 +1790,8 @@ EXPORT_SYMBOL(vhost_chr_write_iter);
 __poll_t vhost_chr_poll(struct file *file, struct vhost_dev *dev,
 			    poll_table *wait)
 {
-	__poll_t mask = 0;
+	/* a write never waits for anything, it's always possible */
+	__poll_t mask = EPOLLOUT | EPOLLWRNORM;
 
 	poll_wait(file, &dev->wait, wait);
 
