@@ -280,7 +280,7 @@ __poll_t vhost_chr_poll(struct file *file, struct vhost_dev *dev,
 ssize_t vhost_chr_read_iter(struct vhost_dev *dev, struct iov_iter *to,
 			    int noblock);
 ssize_t vhost_chr_write_iter(struct vhost_dev *dev,
-			     struct iov_iter *from);
+			     struct iov_iter *from, bool nowait);
 void vhost_clear_device_iotlb(struct vhost_dev *d);
 int vhost_init_device_iotlb(struct vhost_dev *d);
 

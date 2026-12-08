@@ -1564,6 +1564,30 @@ static void vhost_dev_unlock_vqs(struct vhost_dev *d)
 		mutex_unlock(&d->vqs[i]->mutex);
 }
 
+/* Lock the device and all vqs, without waiting for any of them if @nowait */
+static int vhost_dev_lock_iotlb(struct vhost_dev *d, bool nowait)
+{
+	int i;
+
+	if (!nowait) {
+		mutex_lock(&d->mutex);
+		vhost_dev_lock_vqs(d);
+		return 0;
+	}
+
+	if (!mutex_trylock(&d->mutex))
+		return -EAGAIN;
+	for (i = 0; i < d->nvqs; i++) {
+		if (mutex_trylock(&d->vqs[i]->mutex))
+			continue;
+		while (i--)
+			mutex_unlock(&d->vqs[i]->mutex);
+		mutex_unlock(&d->mutex);
+		return -EAGAIN;
+	}
+	return 0;
+}
+
 static inline int vhost_get_avail_idx(struct vhost_virtqueue *vq)
 {
 	__virtio16 idx;
@@ -1669,15 +1693,16 @@ static bool umem_access_ok(u64 uaddr, u64 size, int access)
 }
 
 static int vhost_process_iotlb_msg(struct vhost_dev *dev, u32 asid,
-				   struct vhost_iotlb_msg *msg)
+				   struct vhost_iotlb_msg *msg, bool nowait)
 {
 	int ret = 0;
 
 	if (asid != 0)
 		return -EINVAL;
 
-	mutex_lock(&dev->mutex);
-	vhost_dev_lock_vqs(dev);
+	ret = vhost_dev_lock_iotlb(dev, nowait);
+	if (ret)
+		return ret;
 	switch (msg->type) {
 	case VHOST_IOTLB_UPDATE:
 		if (!dev->iotlb) {
@@ -1721,7 +1746,7 @@ static int vhost_process_iotlb_msg(struct vhost_dev *dev, u32 asid,
 	return ret;
 }
 ssize_t vhost_chr_write_iter(struct vhost_dev *dev,
-			     struct iov_iter *from)
+			     struct iov_iter *from, bool nowait)
 {
 	struct vhost_iotlb_msg msg;
 	size_t offset;
@@ -1774,9 +1799,11 @@ ssize_t vhost_chr_write_iter(struct vhost_dev *dev,
 	if (dev->msg_handler)
 		ret = dev->msg_handler(dev, asid, &msg);
 	else
-		ret = vhost_process_iotlb_msg(dev, asid, &msg);
+		ret = vhost_process_iotlb_msg(dev, asid, &msg, nowait);
 	if (ret) {
-		ret = -EFAULT;
+		/* nothing was done if the locks couldn't be had */
+		if (!nowait || ret != -EAGAIN)
+			ret = -EFAULT;
 		goto done;
 	}
 

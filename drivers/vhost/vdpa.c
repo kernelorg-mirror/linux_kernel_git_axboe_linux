@@ -1414,7 +1414,7 @@ static ssize_t vhost_vdpa_chr_write_iter(struct kiocb *iocb,
 	struct vhost_vdpa *v = file->private_data;
 	struct vhost_dev *dev = &v->vdev;
 
-	return vhost_chr_write_iter(dev, from);
+	return vhost_chr_write_iter(dev, from, false);
 }
 
 static int vhost_vdpa_alloc_domain(struct vhost_vdpa *v)

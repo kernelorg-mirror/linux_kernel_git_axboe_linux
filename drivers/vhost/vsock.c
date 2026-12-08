@@ -1007,7 +1007,7 @@ static ssize_t vhost_vsock_chr_write_iter(struct kiocb *iocb,
 	struct vhost_vsock *vsock = file->private_data;
 	struct vhost_dev *dev = &vsock->dev;
 
-	return vhost_chr_write_iter(dev, from);
+	return vhost_chr_write_iter(dev, from, false);
 }
 
 static __poll_t vhost_vsock_chr_poll(struct file *file, poll_table *wait)
