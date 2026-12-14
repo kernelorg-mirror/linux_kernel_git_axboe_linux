@@ -48,6 +48,9 @@ struct io_waitid {
 #define IO_WAITID_MIN_WOKEN	256U
 #define IO_WAITID_MAX_WOKEN	65536U
 
+/* how many children multishot reaps at a time */
+#define IO_WAITID_BATCH		128U
+
 /*
  * Multishot notes which children it was woken for, so that they can be reaped
  * by pid rather than by looking at all children. Wakeups add to ->woken,
@@ -63,6 +66,11 @@ struct io_waitid_mshot {
 	unsigned int max_woken;
 	unsigned int dropped;
 	bool scan;
+	/* a batch of children being reaped, and the buffers for them */
+	struct wait_batch_event *events;
+	struct wait_batch_info *infos;
+	struct iovec *iovs;
+	unsigned short *bids;
 };
 
 /* IORING_WAITID_RUSAGE, ->wo_rusage points to ->ru */
@@ -261,6 +269,10 @@ void io_waitid_cleanup(struct io_kiocb *req)
 		for (i = 0; i < ms->nr_woken; i++)
 			put_pid(ms->woken[i]);
 		kvfree(ms->mem);
+		kvfree(ms->events);
+		kvfree(ms->infos);
+		kvfree(ms->iovs);
+		kvfree(ms->bids);
 		kfree(ms);
 		iw->ms = NULL;
 	}
@@ -523,121 +535,217 @@ static size_t io_waitid_ru_len(struct io_kiocb *req)
 enum {
 	/* nothing further to reap, request stays armed */
 	IO_WAITID_MSHOT_ARMED,
-	/* request is done, complete it with *res and *cflags */
+	/* request is done, complete it with *res */
 	IO_WAITID_MSHOT_DONE,
 };
 
-enum {
-	/* reaped a child and posted a CQE for it */
-	IO_WAITID_ONE_POSTED,
-	/* no child was ready, *res holds what __do_wait() returned */
-	IO_WAITID_ONE_NONE,
-	/* request must be terminated with *res and *cflags */
-	IO_WAITID_ONE_DONE,
-};
-
-/* reap one child, passing back its state in a 32b CQE */
-static int io_waitid_mshot_one_cqe32(struct io_kiocb *req, struct wait_opts *wo,
-				     int *res, u32 *cflags)
-{
-	struct io_uring_cqe cqe[2] = { };
-	struct io_uring_waitid_info wi;
-	int ret;
-
-	ret = __do_wait(wo);
-	if (ret <= 0) {
-		*res = ret;
-		return IO_WAITID_ONE_NONE;
-	}
-
-	*cflags = io_waitid_fill_cqe32(req, &wi);
-	*res = sizeof(wi);
-	cqe[0].res = *res;
-	cqe[0].flags = *cflags | IORING_CQE_F_MORE;
-	memcpy(&cqe[1], &wi, sizeof(wi));
-	if (io_req_post_cqe32(req, cqe))
-		return IO_WAITID_ONE_POSTED;
-
-	memcpy(&req->big_cqe, &wi, sizeof(wi));
-	return IO_WAITID_ONE_DONE;
-}
-
-/*
- * Reap one child. With provided buffers, the buffer is peeked before reaping
- * as a reaped child can't be put back.
- */
-static int io_waitid_mshot_one(struct io_kiocb *req, struct wait_opts *wo,
-			       int *res, u32 *cflags)
+static size_t io_waitid_mshot_buf_len(struct io_kiocb *req)
 {
 	struct io_waitid *iw = io_kiocb_to_cmd(req, struct io_waitid);
-	size_t si_len = io_waitid_si_len(req);
-	struct io_br_sel sel = { };
-	struct buf_sel_arg arg = { };
-	size_t len = si_len;
-	struct iovec iov;
-	int ret;
+	size_t len = io_waitid_si_len(req);
 
-	*cflags = 0;
-	if (iw->flags & IORING_WAITID_CQE32)
-		return io_waitid_mshot_one_cqe32(req, wo, res, cflags);
 	if (iw->flags & IORING_WAITID_RUSAGE)
 		len += io_waitid_ru_len(req);
-
-	arg.iovs = &iov;
-	arg.nr_iovs = 1;
-	arg.max_len = len;
-	arg.buf_group = iw->buf_group;
-	ret = io_buffers_peek(req, &arg, &sel);
-	if (ret != 1) {
-		*res = ret == -EFAULT ? ret : -ENOBUFS;
-		return IO_WAITID_ONE_DONE;
-	}
-	if (iov.iov_len < len) {
-		io_kbuf_recycle(req, sel.buf_list, 0);
-		*res = -ENOBUFS;
-		return IO_WAITID_ONE_DONE;
-	}
-
-	ret = __do_wait(wo);
-	if (ret <= 0) {
-		io_kbuf_recycle(req, sel.buf_list, 0);
-		*res = ret;
-		return IO_WAITID_ONE_NONE;
-	}
-
-	if (!io_waitid_copy_si(req, iov.iov_base, SIGCHLD) ||
-	    (wo->wo_rusage &&
-	     !io_waitid_copy_ru(req, wo->wo_rusage, iov.iov_base + si_len))) {
-		io_kbuf_recycle(req, sel.buf_list, 0);
-		*res = -EFAULT;
-		return IO_WAITID_ONE_DONE;
-	}
-
-	*res = len;
-	*cflags = io_put_kbuf(req, len, sel.buf_list);
-	/* if the CQ ring is full, the final CQE reports this child */
-	if (io_req_post_cqe(req, *res, *cflags | IORING_CQE_F_MORE))
-		return IO_WAITID_ONE_POSTED;
-	return IO_WAITID_ONE_DONE;
+	return len;
 }
 
 /*
- * Reap the child that a wakeup told us about. Must not modify the wait_opts
- * of the request, io_waitid_wait() may be looking at those.
+ * A reaped child can't be put back, hence a batch needs a buffer for each
+ * child before it reaps any. Peek at up to @max buffers like a bundle receive
+ * does. The ring is locked for the duration of the batch, so they stay ours
+ * until they are committed. Returns how many children the batch can reap.
  */
-static int io_waitid_mshot_pid(struct io_kiocb *req, struct pid *pid, int *res,
-			       u32 *cflags)
+static unsigned int io_waitid_mshot_peek_bufs(struct io_kiocb *req,
+					      unsigned int max,
+					      struct io_br_sel *sel)
 {
-	struct io_waitid_async *iwa = req->async_data;
-	struct wait_opts wo = {
-		.wo_type	= PIDTYPE_PID,
-		.wo_pid		= pid,
-		.wo_flags	= iwa->wo.wo_flags,
-		.wo_info	= iwa->wo.wo_info,
-		.wo_rusage	= iwa->wo.wo_rusage,
+	struct io_waitid *iw = io_kiocb_to_cmd(req, struct io_waitid);
+	struct io_waitid_mshot *ms = iw->ms;
+	size_t len = io_waitid_mshot_buf_len(req);
+	struct buf_sel_arg arg = {
+		.iovs		= ms->iovs,
+		.nr_iovs	= max,
+		.buf_group	= iw->buf_group,
+		.bids		= ms->bids,
 	};
+	unsigned int i, nr;
+	int ret;
 
-	return io_waitid_mshot_one(req, &wo, res, cflags);
+	if (iw->flags & IORING_WAITID_CQE32)
+		return max;
+
+	ret = io_buffers_peek(req, &arg, sel);
+	if (ret <= 0)
+		return 0;
+	nr = ret;
+
+	if (!sel->buf_list) {
+		/* legacy provided buffers are selected one at a time */
+		ms->bids[0] = req->buf_index;
+	} else if (sel->buf_list->flags & IOBL_INC) {
+		/* a commit moves on within the head buffer, pack them in that */
+		void __user *base = ms->iovs[0].iov_base;
+
+		nr = min_t(size_t, ms->iovs[0].iov_len / len, max);
+		for (i = 0; i < nr; i++) {
+			ms->iovs[i].iov_base = base + i * len;
+			ms->iovs[i].iov_len = len;
+			ms->bids[i] = ms->bids[0];
+		}
+	}
+
+	for (i = 0; i < nr; i++) {
+		if (ms->iovs[i].iov_len < len)
+			break;
+	}
+	if (!i)
+		io_kbuf_recycle(req, sel->buf_list, 0);
+	return i;
+}
+
+/*
+ * Post a CQE for each of the @nr children of a batch. They are already
+ * reaped, hence a CQE goes on the overflow list if the CQ ring is full.
+ * Returns -EFAULT if storing the state of a child faulted.
+ */
+static int io_waitid_mshot_post(struct io_kiocb *req, int nr,
+				struct io_br_sel *sel)
+{
+	struct io_waitid *iw = io_kiocb_to_cmd(req, struct io_waitid);
+	struct io_waitid_mshot *ms = iw->ms;
+	size_t si_len = io_waitid_si_len(req);
+	size_t len = io_waitid_mshot_buf_len(req);
+	int i, ret = 0;
+
+	for (i = 0; i < nr; i++) {
+		struct io_uring_cqe cqe[2] = { };
+		struct io_uring_waitid_info wi;
+		void __user *ubuf;
+		bool stored;
+		u32 cflags;
+
+		iw->info = ms->infos[i].info;
+		if (iw->flags & IORING_WAITID_CQE32) {
+			cqe[0].res = sizeof(wi);
+			cqe[0].flags = io_waitid_fill_cqe32(req, &wi) |
+					IORING_CQE_F_MORE;
+			memcpy(&cqe[1], &wi, sizeof(wi));
+			io_req_post_cqe32_overflow(req, cqe);
+			continue;
+		}
+
+		ubuf = ms->iovs[i].iov_base;
+		stored = io_waitid_copy_si(req, ubuf, SIGCHLD);
+		if (stored && (iw->flags & IORING_WAITID_RUSAGE))
+			stored = io_waitid_copy_ru(req, &ms->infos[i].ru,
+						   ubuf + si_len);
+
+		/* commit even on a fault, the next child uses the next buffer */
+		req->buf_index = ms->bids[i];
+		if (sel->buf_list)
+			io_req_set_flags(req, REQ_F_BUFFER_RING | REQ_F_BUFFERS_COMMIT);
+		cflags = io_put_kbuf(req, len, sel->buf_list);
+		if (stored)
+			io_req_post_cqe_overflow(req, len, cflags | IORING_CQE_F_MORE);
+		else
+			ret = -EFAULT;
+	}
+	return ret;
+}
+
+/*
+ * Non-destructive check for whether a child is ready when no provided buffer
+ * is available. Returns -ENOBUFS if a child is ready, -ERESTARTSYS (or 0 for
+ * WNOHANG) if none are, or an error such as -ECHILD.
+ */
+static int io_waitid_mshot_probe(struct wait_opts *wo)
+{
+	struct wait_opts probe = {
+		.wo_type	= wo->wo_type,
+		.wo_pid		= wo->wo_pid,
+		.wo_flags	= wo->wo_flags | WNOHANG | WNOWAIT,
+	};
+	int ret;
+
+	ret = __do_wait(&probe);
+	if (ret > 0)
+		return -ENOBUFS;
+	if (!ret && !(wo->wo_flags & WNOHANG))
+		return -ERESTARTSYS;
+	return ret;
+}
+
+/*
+ * Reap the children that wakeups told us about, in batches. Must not use the
+ * wait_opts of the request, io_waitid_wait() may be looking at those.
+ */
+static int io_waitid_mshot_pids(struct io_kiocb *req, struct pid **pids,
+				unsigned int nr_pids)
+{
+	struct io_waitid *iw = io_kiocb_to_cmd(req, struct io_waitid);
+	struct io_waitid_async *iwa = req->async_data;
+	struct io_waitid_mshot *ms = iw->ms;
+
+	while (nr_pids) {
+		struct wait_opts wo = {
+			.wo_flags	= iwa->wo.wo_flags,
+			.wo_events	= ms->events,
+		};
+		struct io_br_sel sel = { };
+		unsigned int nr;
+		int ret;
+
+		nr = min(nr_pids, IO_WAITID_BATCH);
+		nr = io_waitid_mshot_peek_bufs(req, nr, &sel);
+		if (!nr) {
+			ret = io_waitid_mshot_probe(&iwa->wo);
+			return ret == -ERESTARTSYS ? 0 : ret;
+		}
+		ret = __do_wait_batch_pids(&wo, pids, nr, ms->infos,
+					   iw->flags & IORING_WAITID_RUSAGE);
+		if (ret > 0)
+			ret = io_waitid_mshot_post(req, ret, &sel);
+		else
+			io_kbuf_recycle(req, sel.buf_list, 0);
+		if (ret)
+			return ret;
+		pids += nr;
+		nr_pids -= nr;
+	}
+	return 0;
+}
+
+/*
+ * Reap a batch of the children that are ready, by looking at all children.
+ * Returns how many were reaped, or 0 with *res set if none were or if the
+ * request must terminate.
+ */
+static int io_waitid_mshot_scan(struct io_kiocb *req, int *res)
+{
+	struct io_waitid *iw = io_kiocb_to_cmd(req, struct io_waitid);
+	struct io_waitid_async *iwa = req->async_data;
+	struct io_waitid_mshot *ms = iw->ms;
+	struct io_br_sel sel = { };
+	unsigned int nr;
+	int ret;
+
+	nr = io_waitid_mshot_peek_bufs(req, IO_WAITID_BATCH, &sel);
+	if (!nr) {
+		*res = io_waitid_mshot_probe(&iwa->wo);
+		return 0;
+	}
+
+	iwa->wo.wo_events = ms->events;
+	ret = __do_wait_batch(&iwa->wo, ms->infos, nr,
+			      iw->flags & IORING_WAITID_RUSAGE);
+	if (ret <= 0) {
+		io_kbuf_recycle(req, sel.buf_list, 0);
+		*res = ret;
+		return 0;
+	}
+
+	*res = io_waitid_mshot_post(req, ret, &sel);
+	return *res ? 0 : ret;
 }
 
 /*
@@ -693,13 +801,12 @@ static void io_waitid_mshot_grow(struct io_kiocb *req, unsigned int dropped)
 }
 
 /* called with the request armed and owned, hence no wakeup can queue it */
-static int io_waitid_mshot(struct io_kiocb *req, int *res, u32 *cflags)
+static int io_waitid_mshot(struct io_kiocb *req, int *res)
 {
 	struct io_waitid *iw = io_kiocb_to_cmd(req, struct io_waitid);
 	struct io_waitid_async *iwa = req->async_data;
 	struct io_waitid_mshot *ms = iw->ms;
-	int i, nr, ret, state = IO_WAITID_MSHOT_ARMED;
-	unsigned int dropped;
+	unsigned int i, nr, dropped;
 	bool scan;
 
 	spin_lock_irq(&iw->head->lock);
@@ -716,19 +823,12 @@ static int io_waitid_mshot(struct io_kiocb *req, int *res, u32 *cflags)
 	if (iwa->wo.wo_type == PIDTYPE_PGID)
 		scan = true;
 
-	for (i = 0; i < nr; i++) {
-		struct pid *pid = ms->reap[i];
-
-		/* done by pid even if scanning, that leaves less to find */
-		if (state != IO_WAITID_MSHOT_DONE) {
-			ret = io_waitid_mshot_pid(req, pid, res, cflags);
-			if (ret == IO_WAITID_ONE_DONE)
-				state = IO_WAITID_MSHOT_DONE;
-		}
-		put_pid(pid);
-	}
-	if (state == IO_WAITID_MSHOT_DONE)
-		return state;
+	/* done by pid even if scanning, that leaves less to find */
+	*res = io_waitid_mshot_pids(req, ms->reap, nr);
+	for (i = 0; i < nr; i++)
+		put_pid(ms->reap[i]);
+	if (*res)
+		return IO_WAITID_MSHOT_DONE;
 	if (dropped)
 		io_waitid_mshot_grow(req, dropped);
 
@@ -736,26 +836,22 @@ static int io_waitid_mshot(struct io_kiocb *req, int *res, u32 *cflags)
 		if (!io_waitid_no_children(&iwa->wo))
 			return IO_WAITID_MSHOT_ARMED;
 		*res = -ECHILD;
-		*cflags = 0;
 		return IO_WAITID_MSHOT_DONE;
 	}
 
 	/* first run or overflow, look at all children */
 	do {
-		ret = io_waitid_mshot_one(req, &iwa->wo, res, cflags);
-		if (ret == IO_WAITID_ONE_DONE)
-			return IO_WAITID_MSHOT_DONE;
-		if (ret == IO_WAITID_ONE_NONE) {
-			if (*res == -ERESTARTSYS)
-				return IO_WAITID_MSHOT_ARMED;
-			/* a non-blocking pidfd implies WNOHANG, as in io_waitid() */
-			if (!*res && !(iw->options & WNOHANG))
-				*res = -EAGAIN;
-			return IO_WAITID_MSHOT_DONE;
-		}
+		if (io_waitid_mshot_scan(req, res))
+			continue;
+		if (*res == -ERESTARTSYS)
+			return IO_WAITID_MSHOT_ARMED;
+		/* a non-blocking pidfd implies WNOHANG, as in io_waitid() */
+		if (!*res && !(iw->options & WNOHANG))
+			*res = -EAGAIN;
+		return IO_WAITID_MSHOT_DONE;
 	} while (!need_resched());
 
-	/* not done, make sure that the scan continues on the next run */
+	/* not done, continue the scan on the next run */
 	spin_lock_irq(&iw->head->lock);
 	ms->scan = true;
 	spin_unlock_irq(&iw->head->lock);
@@ -786,7 +882,6 @@ static void io_waitid_mshot_cb(struct io_tw_req tw_req, io_tw_token_t tw)
 	struct io_kiocb *req = tw_req.req;
 	struct io_waitid *iw = io_kiocb_to_cmd(req, struct io_waitid);
 	int ret = -ECANCELED;
-	u32 cflags = 0;
 
 	if (atomic_read(&iw->refs) & IO_WAITID_CANCEL_FLAG)
 		goto done;
@@ -796,7 +891,7 @@ static void io_waitid_mshot_cb(struct io_tw_req tw_req, io_tw_token_t tw)
 		io_waitid_arm(req);
 
 	do {
-		if (io_waitid_mshot(req, &ret, &cflags) == IO_WAITID_MSHOT_DONE)
+		if (io_waitid_mshot(req, &ret) == IO_WAITID_MSHOT_DONE)
 			goto done;
 		if (io_waitid_mshot_release(req))
 			return;
@@ -807,7 +902,7 @@ static void io_waitid_mshot_cb(struct io_tw_req tw_req, io_tw_token_t tw)
 	io_req_task_work_add(req);
 	return;
 done:
-	io_waitid_complete(req, ret, cflags);
+	io_waitid_complete(req, ret, 0);
 	io_req_task_complete(tw_req, tw);
 }
 
@@ -1000,14 +1095,23 @@ int io_waitid_prep(struct io_kiocb *req, const struct io_uring_sqe *sqe)
 		ms->mem = kvmalloc_array(2 * ms->max_woken,
 					 sizeof(struct pid *),
 					 GFP_KERNEL_ACCOUNT);
-		if (!ms->mem)
+		ms->events = wait_batch_events_alloc(IO_WAITID_BATCH);
+		ms->infos = kvmalloc_array(IO_WAITID_BATCH, sizeof(*ms->infos),
+					   GFP_KERNEL_ACCOUNT);
+		ms->iovs = kvmalloc_array(IO_WAITID_BATCH, sizeof(*ms->iovs),
+					  GFP_KERNEL_ACCOUNT);
+		ms->bids = kvmalloc_array(IO_WAITID_BATCH, sizeof(*ms->bids),
+					  GFP_KERNEL_ACCOUNT);
+		if (!ms->mem || !ms->events || !ms->infos || !ms->iovs ||
+		    !ms->bids)
 			return -ENOMEM;
 		ms->woken = ms->mem;
 		ms->reap = ms->mem + ms->max_woken;
 		/* first run must look at all children */
 		ms->scan = true;
 	}
-	if (iw->flags & IORING_WAITID_RUSAGE) {
+	if ((iw->flags & IORING_WAITID_RUSAGE) &&
+	    !(iw->flags & IORING_WAITID_MULTISHOT)) {
 		struct io_waitid_ru *wr;
 
 		wr = kmalloc_obj(*wr, GFP_KERNEL_ACCOUNT);
