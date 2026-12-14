@@ -984,6 +984,35 @@ bool io_req_post_cqe32(struct io_kiocb *req, struct io_uring_cqe cqe[2])
 	return posted;
 }
 
+/*
+ * Like io_req_post_cqe(), for a CQE that can't be held back if the CQ ring
+ * is full, as what it reports can't be undone. It's put on the overflow list.
+ */
+void io_req_post_cqe_overflow(struct io_kiocb *req, s32 res, u32 cflags)
+{
+	struct io_cqe ocqe;
+
+	if (io_req_post_cqe(req, res, cflags))
+		return;
+
+	ocqe = io_init_cqe(req->cqe.user_data, res, cflags);
+	io_cqe_overflow(req->ctx, &ocqe, NULL);
+}
+
+/* io_req_post_cqe_overflow() for a 32b CQE */
+void io_req_post_cqe32_overflow(struct io_kiocb *req, struct io_uring_cqe cqe[2])
+{
+	struct io_big_cqe big_cqe;
+	struct io_cqe ocqe;
+
+	if (io_req_post_cqe32(req, cqe))
+		return;
+
+	ocqe = io_init_cqe(req->cqe.user_data, cqe[0].res, cqe[0].flags);
+	memcpy(&big_cqe, &cqe[1], sizeof(big_cqe));
+	io_cqe_overflow(req->ctx, &ocqe, &big_cqe);
+}
+
 /* drop the request file before the CQE is posted, not deferred after it */
 static void io_req_put_file(struct io_kiocb *req, bool sync)
 {
