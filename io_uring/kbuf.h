@@ -65,6 +65,8 @@ struct buf_sel_arg {
 	unsigned short mode;
 	unsigned short buf_group;
 	unsigned short partial_map;
+	/* if set, filled with the buffer ID of each buffer in ->iovs */
+	unsigned short *bids;
 };
 
 struct io_br_sel io_buffer_select(struct io_kiocb *req, size_t *len,

@@ -326,6 +326,8 @@ static int io_ring_buffers_peek(struct io_kiocb *req, struct buf_sel_arg *arg,
 				kfree(arg->iovs);
 			return -EFAULT;
 		}
+		if (arg->bids)
+			arg->bids[iov - arg->iovs] = READ_ONCE(buf->bid);
 		iov++;
 
 		arg->out_len += len;
