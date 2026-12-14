@@ -355,6 +355,45 @@ repeat:
 	}
 }
 
+/* Release a batch under one tasklist_lock write hold. */
+static void release_tasks_batch(struct wait_batch_event *events,
+				unsigned int nr)
+{
+	unsigned int i, nr_pids = 0;
+	struct pid **pids;
+
+	for (i = 0; i < nr; i++)
+		release_task_pre(&events[i]);
+
+	write_lock_irq(&tasklist_lock);
+	for (i = 0; i < nr; i++)
+		release_task_locked(&events[i]);
+	write_unlock_irq(&tasklist_lock);
+
+	for (i = 0; i < nr; i++)
+		release_task_post_work(&events[i], false);
+
+	/* One pidmap_lock hold for every pid in the batch. */
+	pids = kvmalloc_array(nr * PIDTYPE_MAX, sizeof(*pids), GFP_KERNEL);
+	if (pids) {
+		for (i = 0; i < nr; i++) {
+			unsigned int j;
+
+			for (j = 0; j < PIDTYPE_MAX; j++)
+				pids[nr_pids++] = events[i].post.pids[j];
+		}
+		free_pids_batch(pids, nr_pids);
+		kvfree(pids);
+	} else {
+		for (i = 0; i < nr; i++)
+			free_pids(events[i].post.pids);
+	}
+
+	for (i = 0; i < nr; i++)
+		if (unlikely(events[i].zap_leader))
+			release_task(events[i].leader);
+}
+
 int rcuwait_wake_up(struct rcuwait *w)
 {
 	int ret = 0;
@@ -1946,6 +1985,110 @@ SYSCALL_DEFINE5(waitid, int, which, pid_t, upid, struct siginfo __user *,
 Efault:
 	user_write_access_end();
 	return -EFAULT;
+}
+
+static void do_wait_batch_init(struct wait_opts *wo,
+			       struct wait_batch_info *infos,
+			       unsigned int nr, bool rusage)
+{
+	unsigned int i;
+
+	for (i = 0; i < nr; i++) {
+		memset(&wo->wo_events[i], 0, sizeof(wo->wo_events[i]));
+		if (rusage)
+			wo->wo_events[i].rusage = &infos[i].ru;
+	}
+}
+
+/*
+ * Finish the @nr events that were claimed, tasklist_lock dropped.
+ * Accounting is added to the parent once, and dead children are
+ * released under one tasklist_lock write hold.
+ */
+static long do_wait_batch_finish(struct wait_opts *wo,
+				 struct wait_batch_info *infos, long nr)
+{
+	struct wait_batch_account account = { };
+	struct wait_batch_event *deferred;
+	unsigned int i, nr_deferred = 0;
+
+	for (i = 0; i < nr; i++)
+		wait_zombie_account(&wo->wo_events[i], &account);
+	wait_account_flush(&account);
+
+	deferred = kvmalloc_array(nr, sizeof(*deferred), GFP_KERNEL);
+	for (i = 0; i < nr; i++) {
+		struct wait_batch_event *event = &wo->wo_events[i];
+
+		infos[i].info = event->info;
+		if (deferred && event->state == EXIT_DEAD)
+			event->defer_release = true;
+		wait_event_finish(wo, event);
+		if (event->defer_release)
+			deferred[nr_deferred++] = *event;
+	}
+	if (nr_deferred)
+		release_tasks_batch(deferred, nr_deferred);
+	kvfree(deferred);
+	return nr;
+}
+
+/*
+ * __do_wait() for a batch: claim up to @max children that are ready in
+ * one scan, then finish them. ->wo_events must be from
+ * wait_batch_events_alloc() with room for @max. Returns how many @infos
+ * were filled, or what __do_wait() returns if none were.
+ */
+long __do_wait_batch(struct wait_opts *wo, struct wait_batch_info *infos,
+		     unsigned int max, bool rusage)
+{
+	long ret;
+
+	do_wait_batch_init(wo, infos, max, rusage);
+	wo->wo_max_events = max;
+	ret = do_wait_scan(wo);
+	if (ret > 0)
+		return do_wait_batch_finish(wo, infos, ret);
+	if (!ret && !(wo->wo_flags & WNOHANG))
+		return -ERESTARTSYS;
+	return ret;
+}
+
+/*
+ * Like __do_wait_batch(), for a caller that knows which children to look
+ * at. There's no scan, and it's up to the caller that these are children
+ * that @wo waits for. Only ->wo_flags applies, ->wo_type and ->wo_pid are
+ * overwritten. Returns how many @infos were filled.
+ */
+long __do_wait_batch_pids(struct wait_opts *wo, struct pid **pids,
+			  unsigned int nr_pids, struct wait_batch_info *infos,
+			  bool rusage)
+{
+	unsigned int i;
+
+	do_wait_batch_init(wo, infos, nr_pids, rusage);
+	wo->notask_error = -ECHILD;
+	wo->wo_nr_events = 0;
+	wo->wo_max_events = nr_pids;
+	wo->wo_type = PIDTYPE_PID;
+
+	read_lock(&tasklist_lock);
+	for (i = 0; i < nr_pids; i++) {
+		wo->wo_pid = pids[i];
+		if (pid_has_task(pids[i], PIDTYPE_PID))
+			do_wait_pid(wo);
+	}
+	read_unlock(&tasklist_lock);
+
+	if (!wo->wo_nr_events)
+		return 0;
+	return do_wait_batch_finish(wo, infos, wo->wo_nr_events);
+}
+
+struct wait_batch_event *wait_batch_events_alloc(unsigned int nr)
+{
+	return kvmalloc_array(nr, sizeof(struct wait_batch_event),
+			      GFP_KERNEL_ACCOUNT);
 }
 
 long kernel_wait4(pid_t upid, int __user *stat_addr, int options,
