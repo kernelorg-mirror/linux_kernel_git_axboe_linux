@@ -1302,7 +1302,10 @@ static int wait_task_zombie(struct wait_opts *wo, struct task_struct *p)
 	wo->wo_stat = status;
 
 	if (state == EXIT_TRACE) {
+		struct wait_locks wl = { };
+
 		write_lock_irq(&tasklist_lock);
+		wait_lock_task(&wl, p);
 		/* We dropped tasklist, ptracer could die and untrace */
 		ptrace_unlink(p);
 
@@ -1311,6 +1314,7 @@ static int wait_task_zombie(struct wait_opts *wo, struct task_struct *p)
 		if (do_notify_parent(p, p->exit_signal))
 			state = EXIT_DEAD;
 		p->exit_state = state;
+		wait_unlock(&wl);
 		write_unlock_irq(&tasklist_lock);
 	}
 	if (state == EXIT_DEAD)
