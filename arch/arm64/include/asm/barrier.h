@@ -107,6 +107,30 @@ static inline unsigned long array_index_mask_nospec(unsigned long idx,
 
 /* The compat vDSO includes this header, and clang rejects "rZ" for AArch32 */
 #ifdef __aarch64__
+/*
+ * With a constant size the result only depends on @idx. No flags or second
+ * value are involved that the CPU could predict, hence no CSDB is needed.
+ */
+#define __array_index_nospec __array_index_nospec
+static __always_inline unsigned long __array_index_nospec(unsigned long idx,
+							   unsigned long sz)
+{
+	unsigned long res;
+
+	if (!__builtin_constant_p(sz) || (long)sz < 0)
+		return idx & array_index_mask_nospec(idx, sz);
+
+	/* Sign bit of (idx - sz) & ~idx is set if idx < sz, clear otherwise */
+	asm volatile(
+	"	sub	%0, %1, %2\n"
+	"	bic	%0, %0, %1\n"
+	"	and	%0, %1, %0, asr #63\n"
+	: "=&r" (res)
+	: "r" (idx), "Ir" (sz));
+
+	return res;
+}
+
 /* See ternary_nospec() */
 #define __ternary_nospec __ternary_nospec
 static __always_inline unsigned long __ternary_nospec(unsigned long cond,
