@@ -31,7 +31,10 @@
 
 #define psb_csync()	asm volatile("hint #17" : : : "memory")
 #define __tsb_csync()	asm volatile("hint #18" : : : "memory")
-#define csdb()		asm volatile("hint #20" : : : "memory")
+/* nospectre_v1 patches this out */
+#define csdb()		asm volatile(ALTERNATIVE("hint #20", "nop",	\
+					 ARM64_SPECTRE_V1_NO_CSDB)	\
+				     : : : "memory")
 
 /*
  * Data Gathering Hint:

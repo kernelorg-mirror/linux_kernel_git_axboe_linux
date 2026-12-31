@@ -89,6 +89,8 @@ static __always_inline void arm64_apply_bp_hardening(void)
 		d->fn();
 }
 
+bool spectre_v1_no_csdb(const struct arm64_cpu_capabilities *cap, int scope);
+
 bool has_spectre_v2(const struct arm64_cpu_capabilities *cap, int scope);
 void spectre_v2_enable_mitigation(const struct arm64_cpu_capabilities *__unused);
 

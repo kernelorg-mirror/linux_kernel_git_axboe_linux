@@ -2554,6 +2554,12 @@ static const struct arm64_cpu_capabilities arm64_features[] = {
 		.matches = is_kvm_protected_mode,
 	},
 	{
+		.desc = "Spectre-v1 CSDB barriers disabled",
+		.capability = ARM64_SPECTRE_V1_NO_CSDB,
+		.type = ARM64_CPUCAP_SYSTEM_FEATURE,
+		.matches = spectre_v1_no_csdb,
+	},
+	{
 		.desc = "HCRX_EL2 register",
 		.capability = ARM64_HAS_HCX,
 		.type = ARM64_CPUCAP_STRICT_BOOT_CPU_FEATURE,

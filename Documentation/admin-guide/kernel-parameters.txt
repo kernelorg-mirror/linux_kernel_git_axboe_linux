@@ -4172,7 +4172,7 @@ Kernel parameters
 					       nobp=0 [S390]
 					       nopti [X86,PPC]
 					       nospectre_bhb [ARM64]
-					       nospectre_v1 [X86,PPC]
+					       nospectre_v1 [X86,PPC,ARM64]
 					       nospectre_v2 [X86,PPC,S390,ARM64]
 					       reg_file_data_sampling=off [X86]
 					       retbleed=off [X86]
@@ -4725,9 +4725,10 @@ Kernel parameters
 			history injection) vulnerability. System may allow data leaks
 			with this option.
 
-	nospectre_v1	[X86,PPC,EARLY] Disable mitigations for Spectre Variant 1
-			(bounds check bypass). With this option data leaks are
-			possible in the system.
+	nospectre_v1	[X86,PPC,ARM64,EARLY] Disable mitigations for Spectre
+			Variant 1 (bounds check bypass). With this option data
+			leaks are possible in the system. On arm64 this removes
+			the CSDB barriers, index and pointer masking remain.
 
 	nospectre_v2	[X86,PPC_E500,ARM64,EARLY] Disable all mitigations
 			for the Spectre variant 2 (indirect branch

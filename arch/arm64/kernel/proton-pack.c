@@ -59,9 +59,32 @@ static void update_mitigation_state(enum mitigation_state *oldp,
  * The kernel can't protect userspace for this one: it's each person for
  * themselves. Advertise what we're doing and be done with it.
  */
+static bool __read_mostly __nospectre_v1;
+static int __init parse_spectre_v1_param(char *str)
+{
+	__nospectre_v1 = true;
+	return 0;
+}
+early_param("nospectre_v1", parse_spectre_v1_param);
+
+static bool spectre_v1_mitigations_off(void)
+{
+	return __nospectre_v1 || cpu_mitigations_off();
+}
+
+/* The index and pointer masking stays, only the CSDB after it goes */
+bool spectre_v1_no_csdb(const struct arm64_cpu_capabilities *cap, int scope)
+{
+	return spectre_v1_mitigations_off();
+}
+
 ssize_t cpu_show_spectre_v1(struct device *dev, struct device_attribute *attr,
 			    char *buf)
 {
+	if (spectre_v1_mitigations_off())
+		return sysfs_emit(buf,
+				  "Vulnerable: __user pointer sanitization only\n");
+
 	return sysfs_emit(buf, "Mitigation: __user pointer sanitization\n");
 }
 
