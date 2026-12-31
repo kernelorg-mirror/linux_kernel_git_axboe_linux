@@ -45,6 +45,15 @@ static inline unsigned long array_index_mask_nospec(unsigned long index,
 #endif
 
 /*
+ * Architectures can provide __array_index_nospec() if they have a better
+ * way of clamping the index than and'ing it with array_index_mask_nospec().
+ */
+#ifndef __array_index_nospec
+#define __array_index_nospec(index, size)				\
+	((index) & array_index_mask_nospec(index, size))
+#endif
+
+/*
  * array_index_nospec - sanitize an array index after a bounds check
  *
  * For a code sequence like:
@@ -62,12 +71,11 @@ static inline unsigned long array_index_mask_nospec(unsigned long index,
 ({									\
 	typeof(index) _i = (index);					\
 	typeof(size) _s = (size);					\
-	unsigned long _mask = array_index_mask_nospec(_i, _s);		\
 									\
 	BUILD_BUG_ON(sizeof(_i) > sizeof(long));			\
 	BUILD_BUG_ON(sizeof(_s) > sizeof(long));			\
 									\
-	(typeof(_i)) (_i & _mask);					\
+	(typeof(_i)) __array_index_nospec(_i, _s);			\
 })
 
 #define __nospec_ulong(x)	((__force unsigned long)(x))
